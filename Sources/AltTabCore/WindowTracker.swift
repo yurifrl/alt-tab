@@ -61,9 +61,14 @@ final class WindowTracker {
     /// Serial queue for the AX enumeration sweep. Serial so overlapping
     /// sweeps never interleave writes to `offscreenWindowKeys`.
     private let sweepQueue = DispatchQueue(label: "at.windowtracker.sweep")
-    /// Main-thread generation counter: a slow sweep finishing after a newer
-    /// refresh must not clobber the newer model.
-    private var refreshGen = 0
+    /// Main-thread coalescing: one sweep at a time, and a request that lands
+    /// mid-sweep runs exactly one more when it ends. Every finished sweep is
+    /// applied — discarding superseded ones starved the model whenever
+    /// requests arrived faster than a sweep took.
+    private var sweeping = false
+    private var pendingReason: String?
+    /// Reads the frontmost app's focused window: one AX call, off main.
+    private let focusQueue = DispatchQueue(label: "at.windowtracker.focus")
 
     private init() {}
 
@@ -94,6 +99,7 @@ final class WindowTracker {
     @objc private func appActivated(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         log("ws:activated pid=\(app.processIdentifier) \(app.localizedName ?? "?")")
+        readFocus()
         refresh(reason: "activate")
         // Activation can land before the app settles its focused window —
         // e.g. a browser activated by a URL open from another app reports
@@ -188,6 +194,25 @@ final class WindowTracker {
         observedWindows.removeValue(forKey: pid)
     }
 
+    /// Focus changes made outside the switcher (a click, the Dock, Mission
+    /// Control) must reach the recency order at once: the next trigger press
+    /// cycles from it. The full sweep is too slow a carrier, so the frontmost
+    /// app's focused window is read on its own. Windows with no CGWindowID
+    /// are keyed by title and stay with the sweep.
+    fileprivate func readFocus() {
+        focusQueue.async { [weak self] in
+            guard let front = NSWorkspace.shared.frontmostApplication,
+                  let fw = axCopy(AXUIElementCreateApplication(front.processIdentifier), kAXFocusedWindowAttribute),
+                  CFGetTypeID(fw) == AXUIElementGetTypeID() else { return }
+            let id = axWindowId(fw as! AXUIElement)
+            guard id != 0 else { return }
+            DispatchQueue.main.async {
+                guard let self, Date() >= self.focusSuppressUntil else { return }
+                self.noteFocused("w\(id)")
+            }
+        }
+    }
+
     // MARK: - Model
 
     /// Must be called on the main thread (generation stamping and the apply/
@@ -197,8 +222,8 @@ final class WindowTracker {
     /// silently drops hotkey events until the tap recovers. Enumerate + filter
     /// on the serial sweep queue, apply the snapshot on main.
     func refresh(reason: String) {
-        let gen = refreshGen + 1
-        refreshGen = gen
+        guard !sweeping else { pendingReason = reason; return }
+        sweeping = true
         sweepQueue.async { [weak self] in
             var rows = enumerateWindows()
             // Focused window of the frontmost app → its model key.
@@ -264,7 +289,8 @@ final class WindowTracker {
                 rows[i].colorHex = PrefsStore.color(for: rows[i])
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, gen == self.refreshGen else { return } // superseded sweep
+                guard let self else { return }
+                self.sweeping = false
                 self.windows = rows
                 self.ignoredKeys = Set(rows.filter(\.ignored).map(\.key))
                 if let focused, Date() >= self.focusSuppressUntil { self.noteFocused(focused) }
@@ -276,6 +302,10 @@ final class WindowTracker {
                     self.log("model[\(reason)] \(self.windows.count) rows (unchanged)")
                 }
                 self.notifyChange()
+                if let next = self.pendingReason {
+                    self.pendingReason = nil
+                    self.refresh(reason: next)
+                }
             }
         }
     }
@@ -295,6 +325,9 @@ private func axObserverCallback(
     let name = notification as String
     DispatchQueue.main.async {
         if name == kAXWindowCreatedNotification { tracker.windowCreated(element) }
+        if name == kAXFocusedWindowChangedNotification || name == kAXMainWindowChangedNotification {
+            tracker.readFocus()
+        }
         tracker.refresh(reason: "ax:\(name)")
     }
 }

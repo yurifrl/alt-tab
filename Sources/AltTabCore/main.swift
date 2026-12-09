@@ -105,88 +105,154 @@ func enumerateWindows() -> [WindowModel] {
             }
         }
     }
-    var out: [WindowModel] = []
-    for app in NSWorkspace.shared.runningApplications {
+    // One app's AX round-trips are independent of every other's, and a hung
+    // process blocks its caller for the full AX timeout (1.5 s observed on
+    // stuck WebKit helpers). Query the apps in parallel so a sweep costs the
+    // slowest app, not the sum, and back off the ones that time out.
+    let apps = NSWorkspace.shared.runningApplications.filter {
         // Accessory (menu-bar, LSUIElement) apps carry real windows too — this
         // app's own Preferences window, the sidebar, 1Password. Only
         // .prohibited helpers are skipped.
-        guard app.activationPolicy == .regular || app.activationPolicy == .accessory else { continue }
-        let isRegular = app.activationPolicy == .regular
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        guard let windowsVal = axCopy(axApp, kAXWindowsAttribute),
-              CFGetTypeID(windowsVal) == CFArrayGetTypeID() else {
-            // No AX windows at all — potential "windowless app" row. Accessory
-            // apps stay out: menu-bar agents with no window list would flood
-            // the switcher once "Apps without windows" is Show.
-            if isRegular, PrefsStore.windowlessPolicy != .doNotShow, !app.isHidden {
-                out.append(WindowModel(pid: app.processIdentifier,
-                                       bundleId: app.bundleIdentifier ?? "",
-                                       appLocalName: app.localizedName ?? "?",
-                                       title: app.localizedName ?? "?",
-                                       frame: .zero, minimized: false, ax: nil,
-                                       windowless: true))
-            }
-            continue
+        ($0.activationPolicy == .regular || $0.activationPolicy == .accessory)
+            && !AXBackoff.shouldSkip($0.processIdentifier)
+    }
+    var perApp = [AppSweep](repeating: AppSweep(), count: apps.count)
+    perApp.withUnsafeMutableBufferPointer { buf in
+        let slots = buf
+        DispatchQueue.concurrentPerform(iterations: apps.count) { i in
+            slots[i] = sweepApp(apps[i], onscreen: onscreenByPid[apps[i].processIdentifier] ?? [],
+                                bounds: idsByPidBounds[apps[i].processIdentifier] ?? [:])
         }
-        let cfArr = windowsVal as! CFArray
-        var windows: [AXUIElement] = []
-        windows.reserveCapacity(CFArrayGetCount(cfArr))
-        for i in 0..<CFArrayGetCount(cfArr) {
-            // Borrowed element: retain independently so it outlives cfArr.
-            windows.append(Unmanaged<AXUIElement>.fromOpaque(CFArrayGetValueAtIndex(cfArr, i)).retain().takeRetainedValue())
+    }
+    AXBackoff.prune(alive: Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier)))
+    for sweep in perApp {
+        offscreenWindowKeys.formUnion(sweep.offscreen)
+        offscreenWindowKeys.subtract(sweep.onscreen)
+    }
+    return perApp.flatMap(\.rows)
+}
+
+/// One app's share of a sweep: its rows plus its Space bookkeeping, merged by
+/// the caller so the parallel workers never touch shared state.
+private struct AppSweep {
+    var rows: [WindowModel] = []
+    var offscreen: [WindowKey] = []
+    var onscreen: [WindowKey] = []
+}
+
+/// Processes whose AX server does not answer. Each timeout costs the whole
+/// sweep, so a pid that timed out is left alone for a growing interval
+/// (2 s doubling to 60 s) and rejoins the moment it answers again.
+private enum AXBackoff {
+    private static let lock = NSLock()
+    private static var entries: [pid_t: (until: Date, delay: TimeInterval)] = [:]
+
+    static func shouldSkip(_ pid: pid_t) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries[pid].map { Date() < $0.until } ?? false
+    }
+
+    /// A pid that already timed out is re-probed with a short leash, so
+    /// finding it still hung costs a fraction of the default AX timeout.
+    static func isSuspect(_ pid: pid_t) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries[pid] != nil
+    }
+
+    static func record(_ pid: pid_t, timedOut: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard timedOut else { entries.removeValue(forKey: pid); return }
+        let delay = min((entries[pid]?.delay ?? 1) * 2, 60)
+        entries[pid] = (Date().addingTimeInterval(delay), delay)
+    }
+
+    static func prune(alive: Set<pid_t>) {
+        lock.lock(); defer { lock.unlock() }
+        entries = entries.filter { alive.contains($0.key) }
+    }
+}
+
+/// CGWindowID behind an AX window element (0 when unavailable).
+func axWindowId(_ w: AXUIElement) -> UInt32 {
+    var id: UInt32 = 0
+    return _AXUIElementGetWindow(w, &id) == .success ? id : 0
+}
+
+private func sweepApp(_ app: NSRunningApplication, onscreen onscreenIds: Set<UInt32>,
+                      bounds: [UInt32: CGRect]) -> AppSweep {
+    var out = AppSweep()
+    let isRegular = app.activationPolicy == .regular
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    if AXBackoff.isSuspect(app.processIdentifier) { AXUIElementSetMessagingTimeout(axApp, 0.25) }
+    var windowsRef: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef)
+    AXBackoff.record(app.processIdentifier, timedOut: err == .cannotComplete)
+    guard err == .success, let windowsVal = windowsRef,
+          CFGetTypeID(windowsVal) == CFArrayGetTypeID() else {
+        // No AX windows at all — potential "windowless app" row. Accessory
+        // apps stay out: menu-bar agents with no window list would flood
+        // the switcher once "Apps without windows" is Show.
+        if isRegular, PrefsStore.windowlessPolicy != .doNotShow, !app.isHidden {
+            out.rows.append(WindowModel(pid: app.processIdentifier,
+                                        bundleId: app.bundleIdentifier ?? "",
+                                        appLocalName: app.localizedName ?? "?",
+                                        title: app.localizedName ?? "?",
+                                        frame: .zero, minimized: false, ax: nil,
+                                        windowless: true))
         }
-        let appHidden = app.isHidden
-        for w in windows {
-            // Floating bars/bubbles (Chrome's "Find in page", palettes) are
-            // listed by AX as windows but can't be focused as such.
-            if let sub = axString(axCopy(w, kAXSubroleAttribute)),
-               nonSwitchableSubroles.contains(sub) { continue }
-            // Titles can embed newlines (Chrome bubbles); keep rows single-line.
-            var title = (axString(axCopy(w, kAXTitleAttribute)) ?? "")
-                .components(separatedBy: .newlines).joined(separator: " ")
-            // Accessory apps list utility surfaces too — untitled menu-bar
-            // strips and overlay hooks (MenuBarAgent, Grammarly, TypeWhisper).
-            // Keep only their titled, normal-level windows: menu-bar agents
-            // sit on CG layers ≥ 1 (strips 24/25, Grammarly overlay 1), and
-            // real surfaces (Preferences panes, 1Password) sit on layer 0.
-            if !isRegular && title.isEmpty { continue }
-            // Chrome PWA (app-mode) windows such as Google Meet are standard
-            // windows with an empty AXTitle; label them with the app name so
-            // the title-based switcher filters don't drop them.
-            if title.isEmpty { title = app.localizedName ?? "" }
-            let minimized = (axCopy(w, kAXMinimizedAttribute) as? Bool) ?? false
-            var frame = CGRect.zero
-            if let p = axPoint(axCopy(w, kAXPositionAttribute)),
-               let s = axSize(axCopy(w, kAXSizeAttribute)) {
-                frame = CGRect(origin: p, size: s)
-            }
-            // Match AX window → CGWindow id: same pid + overlapping bounds.
-            var cgId: UInt32?
-            if let candidates = idsByPidBounds[app.processIdentifier] {
-                cgId = candidates.first { $1.intersects(frame) }?.key
-            }
-            let onscreen = cgId.map { onscreenByPid[app.processIdentifier]?.contains($0) ?? false } ?? false
-            // Accessory windows exist only as normal-level CG surfaces; no
-            // layer-0 CG match means overlay/utility (Grammarly edge bar).
-            if !isRegular && cgId == nil { continue }
-            out.append(WindowModel(pid: app.processIdentifier,
-                                   bundleId: app.bundleIdentifier ?? "",
-                                   appLocalName: app.localizedName ?? "?",
-                                   title: title,
-                                   frame: frame,
-                                   minimized: minimized,
-                                   ax: w,
-                                   appHidden: appHidden,
-                                   windowless: false,
-                                   fullscreen: (axCopy(w, "AXFullScreen") as? Bool) ?? false,
-                                   windowId: {
-                                       var id: UInt32 = 0
-                                       return _AXUIElementGetWindow(w, &id) == .success ? id : 0
-                                   }()))
-            // Stash onscreen bit: encode via frame zero + onscreen check site later.
-            if !onscreen { offscreenWindowKeys.insert(WindowKey(pid: app.processIdentifier, title: title, frame: frame)) }
-            else { offscreenWindowKeys.remove(WindowKey(pid: app.processIdentifier, title: title, frame: frame)) }
+        return out
+    }
+    let cfArr = windowsVal as! CFArray
+    var windows: [AXUIElement] = []
+    windows.reserveCapacity(CFArrayGetCount(cfArr))
+    for i in 0..<CFArrayGetCount(cfArr) {
+        // Borrowed element: retain independently so it outlives cfArr.
+        windows.append(Unmanaged<AXUIElement>.fromOpaque(CFArrayGetValueAtIndex(cfArr, i)).retain().takeRetainedValue())
+    }
+    let appHidden = app.isHidden
+    for w in windows {
+        // Floating bars/bubbles (Chrome's "Find in page", palettes) are
+        // listed by AX as windows but can't be focused as such.
+        if let sub = axString(axCopy(w, kAXSubroleAttribute)),
+           nonSwitchableSubroles.contains(sub) { continue }
+        // Titles can embed newlines (Chrome bubbles); keep rows single-line.
+        var title = (axString(axCopy(w, kAXTitleAttribute)) ?? "")
+            .components(separatedBy: .newlines).joined(separator: " ")
+        // Accessory apps list utility surfaces too — untitled menu-bar
+        // strips and overlay hooks (MenuBarAgent, Grammarly, TypeWhisper).
+        // Keep only their titled, normal-level windows: menu-bar agents
+        // sit on CG layers ≥ 1 (strips 24/25, Grammarly overlay 1), and
+        // real surfaces (Preferences panes, 1Password) sit on layer 0.
+        if !isRegular && title.isEmpty { continue }
+        // Chrome PWA (app-mode) windows such as Google Meet are standard
+        // windows with an empty AXTitle; label them with the app name so
+        // the title-based switcher filters don't drop them.
+        if title.isEmpty { title = app.localizedName ?? "" }
+        let minimized = (axCopy(w, kAXMinimizedAttribute) as? Bool) ?? false
+        var frame = CGRect.zero
+        if let p = axPoint(axCopy(w, kAXPositionAttribute)),
+           let s = axSize(axCopy(w, kAXSizeAttribute)) {
+            frame = CGRect(origin: p, size: s)
         }
+        // Match AX window → CGWindow id: same pid + overlapping bounds.
+        let cgId = bounds.first { $1.intersects(frame) }?.key
+        let onscreen = cgId.map { onscreenIds.contains($0) } ?? false
+        // Accessory windows exist only as normal-level CG surfaces; no
+        // layer-0 CG match means overlay/utility (Grammarly edge bar).
+        if !isRegular && cgId == nil { continue }
+        out.rows.append(WindowModel(pid: app.processIdentifier,
+                                    bundleId: app.bundleIdentifier ?? "",
+                                    appLocalName: app.localizedName ?? "?",
+                                    title: title,
+                                    frame: frame,
+                                    minimized: minimized,
+                                    ax: w,
+                                    appHidden: appHidden,
+                                    windowless: false,
+                                    fullscreen: (axCopy(w, "AXFullScreen") as? Bool) ?? false,
+                                    windowId: axWindowId(w)))
+        let key = WindowKey(pid: app.processIdentifier, title: title, frame: frame)
+        if onscreen { out.onscreen.append(key) } else { out.offscreen.append(key) }
     }
     return out
 }
@@ -213,13 +279,15 @@ func activate(_ wm: WindowModel, timeout: TimeInterval = 3.0) -> (title: String,
     return verifyActivation(wm, timeout: timeout)
 }
 
-/// Fire-and-forget commit activation: raise + app activate now (cheap, stays
-/// on main), then the up-to-`timeout` verification poll + AppleScript fallback
-/// on a background queue. The poll sleeps in 0.1 s steps — on main it would
-/// starve the event tap and WindowServer silently drops hotkey events.
+/// Fire-and-forget commit activation, entirely off main: the raise is a
+/// synchronous AX round-trip to the target app, and a busy target (Chrome,
+/// Electron apps) holds it for seconds. On main that froze the just-dismissed
+/// panel on screen — its removal had not been flushed yet — and starved the
+/// event tap, so WindowServer silently dropped hotkey events. The verification
+/// poll + AppleScript fallback follow on the same background queue.
 func activateAndVerify(_ wm: WindowModel, timeout: TimeInterval = 3.0) {
-    beginActivation(wm)
-    DispatchQueue.global().async {
+    DispatchQueue.global(qos: .userInteractive).async {
+        beginActivation(wm)
         _ = verifyActivation(wm, timeout: timeout)
     }
 }
@@ -900,7 +968,20 @@ func runConfigMode() {
 
 switch mode {
 case "config":   runConfigMode()
-case "enum":     printTable(enumerateWindows())
+case "enum":
+    // `enum N` repeats the sweep N times, 2.5 s apart, timing each on stderr:
+    // the first pays for any hung process, the rest show the steady state.
+    let sweeps = CommandLine.arguments.count > 2 ? max(Int(CommandLine.arguments[2]) ?? 1, 1) : 1
+    for i in 1...sweeps {
+        let started = Date()
+        let rows = enumerateWindows()
+        if sweeps > 1 {
+            FileHandle.standardError.write(Data(String(format: "sweep %d: %.3fs, %d windows\n", i, Date().timeIntervalSince(started), rows.count).utf8))
+            if i < sweeps { Thread.sleep(forTimeInterval: 2.5) }
+        } else {
+            printTable(rows)
+        }
+    }
 case "activate": runActivationDemo()
 case "hotkey":   runHotkeyDemo()
 case "panel":    runPanelDemo()
@@ -911,6 +992,6 @@ case "extras":   runExtrasDemo()
 case "spec":     runSpecDemo()
 case "run":      runAgent()
 default:
-    print("usage: AltTabCore [enum|activate|hotkey|panel|track|prefs|prefs-ui|extras|spec|config|run]")
+    print("usage: AltTabCore [enum [sweeps]|activate|hotkey|panel|track|prefs|prefs-ui|extras|spec|config|run]")
     exit(2)
 }
